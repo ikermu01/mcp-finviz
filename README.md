@@ -10,12 +10,12 @@ An **MCP** (Model Context Protocol) server that lets Claude or any other MCP cli
 |---|---|---|
 | Stock info | `get_stock_info` | Price, sector/industry, description, all fundamental and technical metrics, analyst rating changes, why it is moving, peers, ETFs holding it |
 | ETF info | `get_etf_info` | Category, sponsor, index, expense ratio, AUM, holdings count, returns, flows, technicals; UCITS equivalent for US sector ETFs |
-| Maps → Index | `get_index_map` | S&P 500, Dow Jones, Nasdaq 100, Russell 1000/2000, full market or world: performance by sector (or by industry inside a sector), best, worst and largest stocks |
+| Maps → Index | `get_index_map` | S&P 500, Dow Jones, Nasdaq 100, Russell 1000/2000, full market or world: return of the tracking ETF, performance by sector (or by industry inside a sector), best, worst and largest stocks |
 | Maps → ETF → Major ETFs (US) | `get_etf_map` | Performance of US sectors over several time ranges at once; also the other blocks of the map (international, fixed income, commodity…) |
 | News | `get_news` | Market news, blogs, stock / ETF / crypto news, or the news of one ticker |
 | Groups → sector performance | `get_sector_performance` | Sectors, industries, countries or market-cap segments: performance, overview or valuation |
 | ↳ Conversion to UCITS | `get_sector_performance(to_ucits=True)`, `get_ucits_equivalent` | UCITS ETFs (ISIN, London ticker, index) for each US sector or sector ETF |
-| Insider | `get_insider_trading` | SEC Form 4 trades: latest, largest of the week, or per ticker |
+| Insider | `get_insider_trading` | Executed trades (SEC Form 4) and proposed sales (Form 144): latest, largest of the week, or per ticker |
 
 Time ranges for maps: `1d, 1w, 1m, 3m, 6m, 1y, mtd, qtd, ytd, 3y, 5y, 10y`.
 
@@ -99,5 +99,9 @@ npx @modelcontextprotocol/inspector uv --directory . run server.py
 - Quotes are delayed. Metrics that require FINVIZ Elite come back empty and are omitted.
 - finviz covers US-listed securities: UCITS ETFs themselves are not on it. The UCITS conversion identifies the equivalent fund; it does not give the fund's own returns.
 - ETF holdings are not included.
-- Group and sector figures in `get_index_map` and `get_etf_map` are computed by this server (weighted by current market cap or assets), so they can differ from other sources. Raw finviz values for tiny stocks can include extreme figures (e.g. after reverse splits).
+- In `get_index_map`, the return of an index is `reference_etf` (SPY, DIA, QQQ, IWB, IWM, VTI; price return), and each S&P 500 sector shows its Select Sector SPDR. Estimates appear only where there is no such ETF (industries, countries, sectors of other indices, the `world` map), with a `warning` on 3, 5 and 10 year ranges.
+- `estimated_*` figures in `get_index_map`, and `weighted_perf_pct` in `get_etf_map`, are computed by this server, weighting by the estimated size at the start of the period (current market cap or assets divided by 1 + return). They are for comparing, not official returns: they use today's members (index changes and recent listings distort them), ignore float adjustments, capping rules, share issuance, reverse splits and fund flows. Checked against ETFs, index totals matched within about 0.2 points over one month except the Nasdaq 100 (about 2 points), but year to date Nasdaq 100, Russell 2000 and full market were off by 3 to 6 points, and over 10 years the S&P 500 by about 40.
+- The Dow Jones is price-weighted, which market caps cannot reproduce: its groups list each stock's return instead of an estimate.
+- Raw finviz values for tiny stocks can include extreme figures (e.g. after reverse splits): `get_index_map` leaves stocks under USD 300 M out of best/worst (`min_cap_musd`).
+- `Proposed Sale` rows in insider data are announced intentions, not executed trades.
 - In `get_etf_map`, leveraged and inverse ETFs are excluded by default, detected by their name.

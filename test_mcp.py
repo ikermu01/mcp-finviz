@@ -16,9 +16,10 @@ CALLS = [
     ("get_stock_info", {"ticker": "BRK.B"}, "metrics"),
     ("get_etf_info", {"ticker": "XLK"}, "ucits_equivalent"),
     ("get_etf_info", {"ticker": "SPY"}, "metrics"),
-    *[("get_index_map", {"index": i, "period": "ytd", "top": 3}, "groups")
-      for i in ("sp500", "dow_jones", "nasdaq100", "russell1000", "russell2000", "full_market", "world")],
-    ("get_index_map", {"sector": "Technology", "period": "1m", "top": 3}, "groups"),
+    *[("get_index_map", {"index": i, "period": "ytd", "top": 3}, "reference_etf")
+      for i in ("sp500", "dow_jones", "nasdaq100", "russell1000", "russell2000", "full_market")],
+    ("get_index_map", {"index": "world", "period": "ytd", "top": 3}, "groups"),
+    ("get_index_map", {"sector": "Technology", "period": "1m", "top": 3}, "reference_etf"),
     ("get_etf_map", {}, "subgroups"),
     ("get_etf_map", {"subgroup": "Technology", "periods": ["ytd", "5y"]}, "subgroups"),
     ("get_etf_map", {"group": "Fixed Income", "periods": ["1m"]}, "subgroups"),
@@ -34,6 +35,7 @@ CALLS = [
     ("get_insider_trading", {"transaction": "buys", "view": "top_week", "limit": 3}, "trades"),
     ("get_insider_trading", {"view": "top_10pct_owner_week", "limit": 3}, "trades"),
     ("get_insider_trading", {"ticker": "AAPL", "transaction": "sales", "limit": 3}, "trades"),
+    ("get_insider_trading", {"transaction": "proposed_sales", "limit": 3}, "trades"),
     # these must fail cleanly
     ("get_stock_info", {"ticker": "ZZZZQQ"}, "error"),
     ("get_etf_info", {"ticker": "AAPL"}, "error"),

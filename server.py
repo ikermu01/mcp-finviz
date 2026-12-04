@@ -41,6 +41,11 @@ DEFAULT_PERIODS = ["1d", "1w", "1m", "3m", "6m", "ytd", "1y"]
 INDEX_MAPS = {"sp500": "sec", "dow_jones": "sec_dji", "nasdaq100": "sec_ndx",
               "russell1000": "sec_rui", "russell2000": "sec_rut", "full_market": "sec_all",
               "world": "geo"}
+# ETF that tracks each index (world has none): its return is the reliable figure for the index
+BENCHMARKS = {"sp500": "SPY", "dow_jones": "DIA", "nasdaq100": "QQQ", "russell1000": "IWB",
+              "russell2000": "IWM", "full_market": "VTI"}
+PRICE_WEIGHTED = {"dow_jones"}  # market caps cannot reproduce these
+LONG_PERIODS = {"3y", "5y", "10y"}  # estimates drift further from reality
 ETF_GROUPS = Literal["US Sector", "US Large Cap", "US Mid Cap", "US Small Cap", "US",
                      "Global", "International", "Fixed Income", "Commodity", "Strategy",
                      "Crypto", "Forex", "US Volatility"]
@@ -313,7 +318,10 @@ def leaves(node, path=()):
 
 
 def weighted(items: list[tuple[float, float | None]]) -> float | None:
-    valid = [(w, p) for w, p in items if p is not None and w]
+    """Return of a group from (current size, performance %) pairs. Each member is weighted by its
+    size at the start of the period, size / (1 + perf): today's size already contains the move,
+    so weighting by it would overstate the group's return."""
+    valid = [(w / (1 + p / 100), p) for w, p in items if p is not None and w and p > -100]
     total = sum(w for w, _ in valid)
     return round(sum(w * p for w, p in valid) / total, 2) if total else None
 
@@ -325,10 +333,14 @@ def get_index_map(
     period: Annotated[Period, Field(description="Time range of the performance")] = "1d",
     sector: Annotated[str, Field(description="Optional: zoom into one sector (or region for 'world'), e.g. 'Technology'; returns its industries and stocks")] = "",
     top: Annotated[int, Field(ge=1, le=50, description="Number of best/worst/largest stocks to list")] = 10,
+    min_cap_musd: Annotated[float, Field(ge=0, description="Minimum market cap (USD millions) to appear in best/worst; 0 = no filter. Group figures always include every stock")] = 300,
 ) -> str:
-    """The finviz stock map (heatmap) of an index as data: performance of each sector (or of the
-    industries inside one sector), weighted by market cap, plus the best, worst and largest
-    stocks. Performance figures are percentages."""
+    """The finviz stock map (heatmap) of an index as data: performance of the index and its sectors
+    (or of the industries inside one sector) plus the best, worst and largest stocks (micro caps
+    are left out of best/worst, see min_cap_musd). reference_etf is the real return of an ETF
+    tracking the index or S&P 500 sector. Where no ETF exists, estimated_* figures are computed
+    from market caps: rough, only good for comparing. The Dow Jones is price-weighted, so its
+    groups list their stocks instead. Performance figures are percentages (price return)."""
     map_type = INDEX_MAPS[index]
     tree, perf = map_tree(map_type), map_perf(map_type, period)
     stocks = [{"ticker": leaf["name"], "name": leaf.get("description", ""), "path": path,
@@ -350,24 +362,72 @@ def get_index_map(
     for s in stocks:
         if len(s["path"]) > level:
             groups.setdefault(s["path"][level], []).append(s)
+    estimate = index not in PRICE_WEIGHTED
+    etf_perf = map_perf("etf", period) if index in BENCHMARKS else {}
+
+    def reference(ticker):
+        return {"ticker": ticker, "perf_pct": etf_perf.get(ticker)}
+
     total_cap = sum(s["cap"] for s in stocks) or 1
-    summary = [{"name": name, "perf_pct": weighted([(s["cap"], s["perf"]) for s in members]),
-                "weight_pct": round(100 * sum(s["cap"] for s in members) / total_cap, 1),
-                "stocks": len(members)} for name, members in groups.items()]
-    summary.sort(key=lambda g: g["perf_pct"] if g["perf_pct"] is not None else -1e9, reverse=True)
+    summary = []
+    for name, members in groups.items():
+        if estimate:
+            group = {"name": name,
+                     "weight_pct": round(100 * sum(s["cap"] for s in members) / total_cap, 1),
+                     "stocks": len(members)}
+            sector_name = ucits.find_sector(name) if index == "sp500" and not level else None
+            if sector_name:
+                group["reference_etf"] = reference(ucits.SECTORS[sector_name]["us_etf"])
+            else:
+                group["estimated_perf_pct"] = weighted([(s["cap"], s["perf"]) for s in members])
+        else:
+            group = {"name": name, "stocks": len(members),
+                     "members": [{"ticker": s["ticker"], "perf_pct": s["perf"]} for s in members]}
+        summary.append(group)
+
+    def order(group):
+        value = group.get("reference_etf", {}).get("perf_pct")
+        if value is None:
+            value = group.get("estimated_perf_pct")
+        return float("-inf") if value is None else value
+
+    if estimate:
+        summary.sort(key=order, reverse=True)
 
     def brief(s):
         return {"ticker": s["ticker"], "name": s["name"], "perf_pct": s["perf"],
                 "market_cap_musd": s["cap"]}
 
-    ranked = sorted((s for s in stocks if s["perf"] is not None), key=lambda s: s["perf"], reverse=True)
-    return {"index": index, "period": period, "sector": sector or None,
-            "total_perf_pct": weighted([(s["cap"], s["perf"]) for s in stocks]),
-            "groups": summary,
-            "best": [brief(s) for s in ranked[:top]],
-            "worst": [brief(s) for s in ranked[::-1][:top]],
-            "largest": [brief(s) for s in sorted(stocks, key=lambda s: s["cap"], reverse=True)[:top]],
-            "note": "Group performance is computed here (current market-cap weights), not published by finviz."}
+    ranked = sorted((s for s in stocks if s["perf"] is not None and s["cap"] >= min_cap_musd),
+                    key=lambda s: s["perf"], reverse=True)
+    result = {"index": index, "period": period, "sector": sector or None}
+    if not sector and index in BENCHMARKS:
+        result["reference_etf"] = reference(BENCHMARKS[index])
+    elif sector and index == "sp500":
+        name = ucits.find_sector(sector)
+        if name:
+            result["reference_etf"] = reference(ucits.SECTORS[name]["us_etf"])
+    if estimate and "reference_etf" not in result:
+        result["estimated_total_perf_pct"] = weighted([(s["cap"], s["perf"]) for s in stocks])
+    estimated = "estimated_total_perf_pct" in result or any("estimated_perf_pct" in g for g in summary)
+    notes = []
+    if "reference_etf" in result or any("reference_etf" in g for g in summary):
+        notes.append("reference_etf is the price return of an ETF tracking that index or sector.")
+    if estimated:
+        notes.append("estimated_* figures are computed here (estimated start-of-period market cap, today's "
+                     "members, no index float or capping rules): rough, use them to compare, not as official returns.")
+    if not estimate:
+        notes.append("This index is price-weighted: no group estimate is computed from market caps.")
+    if estimated and period in LONG_PERIODS:
+        result["warning"] = (f"Over {period} the estimated_* figures can be far from reality: index members "
+                             "and share counts have changed a lot. Do not rely on them.")
+    result.update({"groups": summary,
+                   "best_worst_min_cap_musd": min_cap_musd,
+                   "best": [brief(s) for s in ranked[:top]],
+                   "worst": [brief(s) for s in ranked[::-1][:top]],
+                   "largest": [brief(s) for s in sorted(stocks, key=lambda s: s["cap"], reverse=True)[:top]],
+                   "note": " ".join(notes)})
+    return result
 
 
 def etf_group(group: str) -> dict[str, list]:
@@ -587,32 +647,46 @@ def get_ucits_equivalent(
 # ---------------------------------------------------------------------------
 # STEP 7. Insider trading
 # ---------------------------------------------------------------------------
+TRANSACTIONS = {"buys": "Buy", "sales": "Sale", "proposed_sales": "Proposed Sale"}
+INSIDER_COLUMNS = {"Insider Trading": "Owner", "SEC Form 4": "Filed", "form4_url": "filing_url"}
+PROPOSED_NOTE = ("'Proposed Sale' rows are Form 144 notices of an intention to sell, not executed trades; "
+                 "the same shares may appear again as a 'Sale'. Do not add them up.")
+
+
+def insider_result(info: dict, rows: list[dict], transaction: str, limit: int) -> dict:
+    """Same keys for ticker and market tables, filtered to the exact kind of transaction."""
+    if transaction != "all":
+        rows = [r for r in rows if r.get("Transaction") == TRANSACTIONS[transaction]]
+    trades = [{INSIDER_COLUMNS.get(k, k): v for k, v in r.items()} for r in rows[:limit]]
+    result = {**info, "transaction": transaction, "trades": trades}
+    if any(t.get("Transaction") == "Proposed Sale" for t in trades):
+        result["note"] = PROPOSED_NOTE
+    return result
+
+
 @tool
 def get_insider_trading(
     ticker: Annotated[str, Field(description="Optional: insiders of one company")] = "",
-    transaction: Annotated[Literal["all", "buys", "sales"], Field(description="Kind of transaction")] = "all",
+    transaction: Annotated[Literal["all", "buys", "sales", "proposed_sales"], Field(description="Kind of transaction. sales = executed; proposed_sales = Form 144 notices")] = "all",
     view: Annotated[Literal["latest", "top_week", "top_10pct_owner_week"], Field(description="Used when no ticker is given: latest filings or largest of the last week")] = "latest",
     limit: Annotated[int, Field(ge=1, le=200)] = 30,
 ) -> str:
-    """Insider trading (SEC Form 4) from finviz: who bought or sold, role, date, price, shares,
-    value and link to the filing. For the whole US market or for one ticker."""
+    """Insider trading from finviz: executed trades (SEC Form 4) and proposed sales (Form 144):
+    who, role, date, price, shares, value and link to the filing. For the whole US market or for
+    one ticker."""
     if ticker.strip():
         table = find_table(quote_page(ticker), "Insider Trading", "Relationship", "Transaction")
         if not table:
             return {"ticker": normalize(ticker), "trades": [], "note": "No insider trades listed (normal for ETFs)"}
-        rows = table_rows(table, 500)
-        if transaction != "all":
-            wanted = "Buy" if transaction == "buys" else "Sale"
-            rows = [r for r in rows if r.get("Transaction") == wanted]
-        return {"ticker": normalize(ticker), "transaction": transaction, "trades": rows[:limit]}
-    code = {"all": 7, "buys": 1, "sales": 2}[transaction]
+        return insider_result({"ticker": normalize(ticker)}, table_rows(table, 500), transaction, limit)
+    code = {"all": 7, "buys": 1, "sales": 2, "proposed_sales": 2}[transaction]
     query = {"latest": f"tc={code}",
              "top_week": f"or=-10&tv=100000&tc={code}&o=-transactionValue",
              "top_10pct_owner_week": f"or=10&tv=1000000&tc={code}&o=-transactionValue"}[view]
     table = page(f"insidertrading?{query}").select_one("#insider-table")
     if not table:
         raise FinvizError("Insider table not found on finviz")
-    return {"view": view, "transaction": transaction, "trades": table_rows(table, limit)}
+    return insider_result({"view": view}, table_rows(table, 500), transaction, limit)
 
 
 if __name__ == "__main__":
