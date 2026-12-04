@@ -1,0 +1,6 @@
+# Entornos virtuales
+.venv*/
+venv/
+# Caché
+__pycache__/
+.cache/
