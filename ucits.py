@@ -1,7 +1,8 @@
 """US sector ETF -> UCITS equivalent (what a European retail investor can actually buy).
 
 ISINs checked against Finect and London tickers against Yahoo Finance (December 2026).
-All lines below quote in USD on the London Stock Exchange except IUSP (pence).
+Sector lines below quote in USD on the London Stock Exchange except IUSP (pence).
+Industry funds (INDUSTRIES) may quote in pence or only outside London: see each ticker.
 The same fund has other tickers on Xetra, Borsa Italiana, etc.: search by ISIN.
 """
 
@@ -58,6 +59,97 @@ NOTE = (
     "rules). Returns are in USD: an EUR investor also carries currency risk. Check KID, TER "
     "and listing at your broker."
 )
+
+
+def _fund(name, isin, index, lse="", other=""):
+    fund = {"name": name, "isin": isin, "index": index}
+    fund.update({"lse_ticker": lse} if lse else {"ticker": other})
+    return fund
+
+
+_BIOTECH = [
+    _fund("iShares Nasdaq US Biotechnology UCITS ETF (Acc)", "IE00BYXG2H39", "Nasdaq Biotechnology", "BTEC"),
+    _fund("Invesco NASDAQ Biotech UCITS ETF", "IE00BQ70R696", "Nasdaq Biotechnology", "SBIO")]
+_SEMIS = [
+    _fund("VanEck Semiconductor UCITS ETF", "IE00BMC38736", "MVIS US Listed Semiconductor 10% Capped", "SMH"),
+    _fund("iShares MSCI Global Semiconductors UCITS ETF (Acc)", "IE000I8KRLL9",
+          "MSCI global semiconductors", "SEMI")]
+_BANKS = [
+    _fund("iShares S&P U.S. Banks UCITS ETF", "IE00BD3V0B10", "S&P 900 Banks (capped)", "BNKS"),
+    _fund("Xtrackers MSCI USA Banks UCITS ETF 1D", "IE00BDVPTJ63", "MSCI USA Banks (capped)", "XUFB")]
+_AEROSPACE = [
+    _fund("iShares U.S. Aerospace & Defence UCITS ETF (Acc)", "IE000IR2DEM6",
+          "Dow Jones U.S. Select Aerospace & Defense (capped)", other="DFCU.DE")]
+_MEDICAL = [
+    _fund("iShares US Medical Devices UCITS ETF (Acc)", "IE00BMX0DF60",
+          "Dow Jones U.S. Select Medical Equipment (capped)", other="UMDV.AS")]
+_EXPLORATION = [
+    _fund("iShares Oil & Gas Exploration & Production UCITS ETF (Acc)", "IE00B6R51Z18",
+          "S&P Commodity Producers Oil & Gas E&P (global)", "SPOG")]
+_OIL_SERVICES = [
+    _fund("VanEck Oil Services UCITS ETF", "IE000NXF88S1", "MVIS US Listed Oil Services", "OIHV")]
+_MLP = [
+    _fund("Invesco Morningstar US Energy Infrastructure MLP UCITS ETF", "IE00B8CJW150",
+          "Morningstar MLP Composite", "MLPS")]
+_MIDSTREAM = [
+    _fund("Alerian Midstream Energy Dividend UCITS ETF", "IE00BKPTXQ89",
+          "Alerian Midstream Energy Dividend", "MMLP")]
+_MINING = [
+    _fund("VanEck S&P Global Mining UCITS ETF", "IE00BDFBTQ78", "S&P Global Mining (global)", "GDIG")]
+_INTERNET = [
+    _fund("First Trust Dow Jones Internet UCITS ETF", "IE00BG0SSC32", "Dow Jones Internet Composite", "FDNU")]
+
+# (US ETFs, match, UCITS funds). match: "industry" = US funds of the same industry;
+# "approximate" = same theme but another universe (global, other segment or other mandate)
+INDUSTRIES = [
+    (("IBB", "XBI", "FBT", "PBE", "BBC"), "industry", _BIOTECH),
+    (("SOXX", "SMH", "XSD"), "approximate", _SEMIS),
+    (("KBWB", "KBE"), "industry", _BANKS),
+    (("KRE", "IAT"), "approximate", _BANKS),          # regional banks vs banks led by the largest
+    (("ITA", "PPA"), "industry", _AEROSPACE),
+    (("IHI",), "industry", _MEDICAL),
+    (("XOP", "IEO", "PXE", "FCG"), "approximate", _EXPLORATION),
+    (("OIH", "IEZ", "XES", "PXJ"), "industry", _OIL_SERVICES),
+    (("AMLP", "MLPA"), "industry", _MLP),
+    (("MLPX", "EMLP"), "approximate", _MIDSTREAM),
+    (("XME",), "approximate", _MINING),
+    (("FDN",), "industry", _INTERNET),
+    (("PNQI",), "approximate", _INTERNET),
+]
+BY_ETF = {t: (match, funds) for tickers, match, funds in INDUSTRIES for t in tickers}
+
+# Broad US sector ETFs: the sector UCITS is a fair replacement (same sector, other index)
+BROAD = set("""VDE FENY IYE VDC FSTA IYK VHT IYH FHLC VAW IYM FMAT VNQ SCHH IYR ICF RWR FRI
+VGT IYW FTEC VIS FIDU IYJ VPU FUTY IDU VFH IYF FNCL VCR FDIS IYC VOX FCOM""".split())
+
+MATCHES = {
+    "reference": "the sector's Select Sector SPDR: the UCITS funds track the same or a very similar index",
+    "same_sector": "broad ETF of the same sector with another index",
+    "industry": "UCITS of the same US industry (index may differ: check it)",
+    "approximate": "same theme but another universe or mandate: not a like-for-like replacement",
+    "sector_only": "no UCITS for this niche or strategy is mapped: the funds are the whole sector, a much broader bet",
+    "none": "no UCITS equivalent is mapped",
+}
+
+
+def for_etf(ticker: str, sector: str | None = None, leveraged: bool = False) -> dict:
+    """{"match", "ucits"} for a US sector ETF. sector = finviz sector it belongs to, if known."""
+    if leveraged:
+        return {"match": "none", "ucits": []}
+    if ticker in BY_ETF:
+        match, funds = BY_ETF[ticker]
+        return {"match": match, "ucits": funds}
+    if not sector:
+        return {"match": "none", "ucits": []}
+    if ticker == SECTORS[sector]["us_etf"]:
+        match = "reference"
+    else:
+        match = "same_sector" if ticker in BROAD else "sector_only"
+    return {"match": match, "ucits": SECTORS[sector]["ucits"]}
+
+
+def short(funds: list[dict]) -> list[str]:
+    return [f"{f.get('lse_ticker') or f['ticker']} ({f['isin']})" for f in funds]
 
 
 def find_sector(text: str) -> str | None:
