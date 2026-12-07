@@ -1,19 +1,24 @@
-"""finviz.com MCP server: stock and ETF info, maps, news, sector groups and insider trading.
+"""finviz.com MCP server: stock and ETF info, financial statements, market overview, calendars,
+maps, screener signals, news, sector groups, futures/forex/crypto and insider trading.
 
 Design (same as mcp-investing / mi-yahoo-finance):
   - one function decorated with @mcp.tool() = one tool; its docstring is what the model reads;
   - compact JSON responses, errors returned as {"error": ...} so the model can react;
   - a single function, fetch(), talks to finviz: honest User-Agent, cache and a minimum
     pause between requests. It only requests paths that finviz's robots.txt allows
-    (never /export, /screener, /chart, /search...).
-Pages are parsed from HTML (maps come as JSON), so a redesign of finviz can break a tool.
+    (never /export, /chart, /search...; from /screener only the signal pages it lists, as listed).
+Pages are parsed from HTML or the JSON embedded in them (maps and statements come as JSON), so a
+redesign of finviz can break a tool.
 """
+import html
 import json
 import re
+import statistics
 import time
+from datetime import date, datetime, timedelta, timezone
 from functools import wraps
 from typing import Annotated, Literal
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 from bs4 import BeautifulSoup
@@ -28,6 +33,9 @@ mcp = FastMCP("mcp-finviz")
 # STEP 1. Configuration
 # ---------------------------------------------------------------------------
 BASE = "https://finviz.com/"
+# a redirect is only followed if it stays on finviz and avoids these paths
+NO_FOLLOW = re.compile(r"/(export|grp_export|portfolio_export|chart|image|fut_image|fut_chart|fx_image|"
+                       r"mktstats_image|publish|search|screener|store|api/v1|login|register)")
 HEADERS = {"User-Agent": "mcp-finviz/0.1 (personal, educational use)"}
 MIN_INTERVAL = 0.5          # seconds between two requests to finviz
 TTL_LIVE = 60               # quotes, news, groups, insiders
@@ -92,18 +100,33 @@ _cache: dict[str, tuple[float, str]] = {}
 _last_request = 0.0
 
 
+def redirect_target(url: str, location: str) -> str:
+    target = urljoin(url, location)
+    parts = urlsplit(target)
+    if parts.path.startswith("/elite"):
+        raise FinvizError("That data is only available to FINVIZ Elite subscribers")
+    if parts.scheme != "https" or parts.netloc != "finviz.com" or NO_FOLLOW.match(parts.path):
+        raise FinvizError(f"finviz redirected to a page this server does not request: {target}")
+    return target
+
+
 def fetch(path: str, ttl: int = TTL_LIVE) -> str:
     global _last_request
     hit = _cache.get(path)
     if hit and time.time() - hit[0] < ttl:
         return hit[1]
-    time.sleep(max(0.0, _last_request + MIN_INTERVAL - time.monotonic()))
-    try:
-        r = httpx.get(BASE + path, headers=HEADERS, timeout=30, follow_redirects=True)
-    except httpx.HTTPError as e:
-        raise FinvizError(f"Network error calling finviz: {e}") from None
-    finally:
-        _last_request = time.monotonic()
+    url = BASE + path
+    for _ in range(4):
+        time.sleep(max(0.0, _last_request + MIN_INTERVAL - time.monotonic()))
+        try:
+            r = httpx.get(url, headers=HEADERS, timeout=30)
+        except httpx.HTTPError as e:
+            raise FinvizError(f"Network error calling finviz: {e}") from None
+        finally:
+            _last_request = time.monotonic()
+        if not r.is_redirect:
+            break
+        url = redirect_target(url, r.headers.get("location", ""))
     if r.status_code == 404:
         raise FinvizError("finviz has no page for that request (unknown ticker?)")
     if r.status_code in (403, 429):
@@ -133,6 +156,20 @@ def text(node) -> str:
     return " ".join(node.get_text(" ", strip=True).split()) if node else ""
 
 
+def embedded(soup, key: str) -> dict | None:
+    """The first JSON object embedded in a <script> of the page that has this key."""
+    for script in soup.find_all("script"):
+        body = (script.string or "").strip()
+        if body.startswith("{") and f'"{key}"' in body:
+            try:
+                data = json.loads(body)
+            except ValueError:
+                continue
+            if key in data:
+                return data
+    return None
+
+
 # ---------------------------------------------------------------------------
 # STEP 3. Quote page (stocks and ETFs share it)
 # ---------------------------------------------------------------------------
@@ -154,6 +191,10 @@ def snapshot(soup) -> dict:
         if key == "Tags":
             data.setdefault("Tags", []).append(value)
             continue
+        if key == "EPS next Y" and value.endswith("%"):
+            key = "EPS growth next Y"  # finviz uses one label for the estimate and its growth
+        if key == "Payout":
+            key = "Payout (last fiscal year)"  # finviz calls it ttm, but it matches the last fiscal year
         n = 2
         base = key
         while key in data:  # finviz repeats some labels ("EPS next Y")
@@ -245,15 +286,41 @@ def ticker_news(soup, limit: int) -> list[dict]:
     return items
 
 
+def ownership(soup) -> dict | None:
+    data = embedded(soup, "managersOwnership")
+    if not data:
+        return None
+    return {out_key: [{"name": o["name"], "pct": round(o["percOwnership"], 2)} for o in data.get(key) or []]
+            for key, out_key in (("managersOwnership", "top_managers"), ("fundsOwnership", "top_funds"))}
+
+
+def revenue_breakdown(soup) -> dict | None:
+    data = (embedded(soup, "revenue") or {}).get("revenue")
+    if not isinstance(data, dict):
+        return None
+    result = {}
+    for key, out_key in (("products_and_services", "by_product"), ("segment", "by_segment"),
+                         ("regions", "by_region")):
+        block = data.get(key) or {}
+        if block.get("revenues"):
+            result["unit"] = f"{block.get('unit', 'USD')} millions, by fiscal year"
+            result[out_key] = {name: {v["fiscal_year"]: round(v["value"] / 1e6, 1)
+                                      for v in values if v.get("value") is not None}
+                               for name, values in block["revenues"].items()}
+    return result or None
+
+
 @tool
 def get_stock_info(
     ticker: Annotated[str, Field(description=TICKER_DESC)],
     analyst_ratings: Annotated[int, Field(ge=0, le=30, description="Recent analyst rating changes to include")] = 10,
+    details: Annotated[bool, Field(description="Include top institutional holders and revenue by product, segment and region")] = True,
 ) -> str:
     """Stock overview from finviz: price, sector/industry, description, all fundamental and
     technical metrics (P/E, EPS growth, margins, debt, insider/institutional ownership, short
     float, RSI, SMAs, performance, target price...), analyst rating changes, why it is moving,
-    peers and ETFs holding it. For ETFs use get_etf_info."""
+    top institutional holders (% owned), revenue by product/segment/region, peers and ETFs holding
+    it. For full financial statements use get_financials; for ETFs use get_etf_info."""
     soup = quote_page(ticker)
     info = header(soup, ticker)
     info.update(classification(soup, {"sector": "sec_", "industry": "industry_",
@@ -270,6 +337,11 @@ def get_stock_info(
     ratings = find_table(soup, "Date", "Action", "Analyst")
     if ratings and analyst_ratings:
         info["analyst_ratings"] = table_rows(ratings, analyst_ratings)
+    if details:
+        for key, value in (("institutional_ownership", ownership(soup)),
+                           ("revenue_breakdown", revenue_breakdown(soup))):
+            if value:
+                info[key] = value
     info.update(related(soup))
     return info
 
@@ -280,7 +352,7 @@ def get_etf_info(
 ) -> str:
     """ETF overview from finviz: price, category, sponsor, index tracked, expense ratio, AUM,
     number of holdings, dividend, returns, fund flows, performance, technicals, description and
-    similar ETFs. For US sector ETFs it also gives the UCITS equivalent. finviz covers
+    similar ETFs. For US sector and industry ETFs it also gives the UCITS equivalent. finviz covers
     US-listed ETFs only (not UCITS)."""
     soup = quote_page(ticker)
     metrics = snapshot(soup)
@@ -291,10 +363,172 @@ def get_etf_info(
     info["description"] = text(soup.select_one(".quote_profile-bio"))
     info["metrics"] = metrics
     info.update(related(soup))
-    sector = ucits.find_sector(info["ticker"]) or _sector_of_etf(info["ticker"])
-    if sector:
-        info["ucits_equivalent"] = _ucits_entry(sector, info["ticker"])
+    equivalent = _ucits_for_etf(info["ticker"], info["name"])
+    if equivalent:
+        info["ucits_equivalent"] = equivalent
     return info
+
+
+STATEMENTS = {"income": "I", "balance": "B", "cashflow": "C"}
+
+
+@tool
+def get_financials(
+    ticker: Annotated[str, Field(description="US-listed stock ticker: AAPL, JPM, TSM")],
+    statement: Annotated[Literal["income", "balance", "cashflow"], Field(description="Which statement")] = "income",
+    frequency: Annotated[Literal["annual", "quarterly"], Field(description="Fiscal years or quarters")] = "annual",
+    periods: Annotated[int, Field(ge=1, le=20, description="Number of most recent columns (annual income and cash flow start with TTM)")] = 5,
+) -> str:
+    """Financial statements of a company from finviz: income statement, balance sheet or cash flow,
+    annual or quarterly, newest first, including the ratios finviz lists with each one. Monetary
+    figures and share counts are in millions; per-share values, ratios, margins (%) and headcount
+    are not. Line names are finviz's: for some foreign companies (e.g. TSM) the cash flow
+    'Net Income' is close to pre-tax income, so take net income from the income statement."""
+    symbol = normalize(ticker)
+    code = STATEMENTS[statement] + ("A" if frequency == "annual" else "Q")
+    data = fetch_json(f"api/statement?t={symbol}&so=F&s={code}", TTL_STATIC)
+    table = data.get("data")
+    if not table or "Period" not in table:
+        raise FinvizError(f"No financial statements for '{ticker}' (unknown ticker or an ETF)")
+    rows = {name: values[:periods] for name, values in table.items()
+            if name not in ("Period", "Period End Date", "Period Length") and any(values[:periods])}
+    return {"ticker": symbol, "statement": statement, "frequency": frequency,
+            "currency": data.get("currency"), "periods": table["Period"][:periods],
+            "period_end": table.get("Period End Date", [])[:periods], "rows": rows}
+
+
+def millions(value):
+    return None if value is None else round(value, 1)
+
+
+def surprise(actual, estimate):
+    if actual is None or not estimate:
+        return None
+    return round(100 * (actual - estimate) / abs(estimate), 2)
+
+
+def present(entry: dict) -> dict:
+    return {k: v for k, v in entry.items() if v is not None}
+
+
+def earnings_row(e: dict) -> dict:
+    return present({"fiscal_period": e["fiscalPeriod"], "period_end": e.get("fiscalEndDate"),
+                    "report_date": (e.get("earningsDate") or "")[:10] or None,
+                    "eps_estimate": rounded(e.get("epsEstimate"), 4), "eps_actual": rounded(e.get("epsActual"), 4),
+                    "eps_surprise_pct": surprise(e.get("epsActual"), e.get("epsEstimate")),
+                    "sales_estimate_musd": millions(e.get("salesEstimate")),
+                    "sales_actual_musd": millions(e.get("salesActual")),
+                    "sales_surprise_pct": surprise(e.get("salesActual"), e.get("salesEstimate")),
+                    "eps_analysts": e.get("epsAnalysts")})
+
+
+def split_periods(entries: list, periods: int) -> tuple[list, list]:
+    """(last reported, newest first; next estimated, nearest first). finviz does not send them sorted."""
+    ordered = sorted(entries, key=lambda e: e.get("fiscalEndDate") or "")
+    reported = [e for e in ordered if e.get("epsActual") is not None]
+    last = reported[-1].get("fiscalEndDate") or "" if reported else ""
+    upcoming = [e for e in ordered if e.get("epsActual") is None and (e.get("fiscalEndDate") or "") > last]
+    return reported[::-1][:periods], upcoming[:periods]
+
+
+def earnings_history(data: dict, periods: int) -> dict:
+    reactions = {r["fiscalPeriod"]: r["reactions"] for r in data.get("priceReactionData") or []}
+    quarters, _ = split_periods(data.get("earningsData") or [], periods)
+    years, _ = split_periods(data.get("earningsAnnualData") or [], periods)
+    rows = []
+    for e in quarters:
+        row = earnings_row(e)
+        reaction = reactions.get(e["fiscalPeriod"]) or {}
+        opened, closed = reaction.get("open") or {}, reaction.get("close") or {}
+        row.update(present({"open_gap_pct": rounded(opened.get("priceDiff")),
+                            "reaction_day_pct": rounded(closed.get("priceDiff")),
+                            "spy_same_day_pct": rounded(closed.get("spyPriceDiff"))}))
+        rows.append(row)
+    return {"last_report": (data.get("earningsDate") or "")[:10] or None, "quarters": rows,
+            "years": [earnings_row(e) for e in years]} if rows or years else {}
+
+
+def forecast_history(data: dict, periods: int) -> dict:
+    if not data.get("targetPrice"):
+        return {}
+    close = data.get("lastClose")
+    target = {"mean": data["targetPrice"], "low": data.get("targetPriceLow"), "high": data.get("targetPriceHigh"),
+              "analysts": data.get("targetPriceAnalysts"), "last_close": rounded(close),
+              "upside_pct": round(100 * (data["targetPrice"] / close - 1), 2) if close else None}
+    history = sorted(data.get("recommendationsData") or [], key=lambda r: r["recomDate"])
+    recommendations = []
+    if history:
+        latest = date.fromisoformat(history[-1]["recomDate"][:10])
+        for label, days in (("latest", 0), ("1m_before", 30), ("3m_before", 91), ("1y_before", 365)):
+            cutoff = (latest - timedelta(days=days)).isoformat()
+            older = [r for r in history if r["recomDate"][:10] <= cutoff]
+            if older:
+                r = older[-1]
+                recommendations.append({"when": label, "date": r["recomDate"][:10],
+                                        **{k: r.get(k) for k in ("buy", "overweight", "hold", "underweight", "sell")}})
+    _, quarters = split_periods(data.get("earningsData") or [], periods)
+    _, years = split_periods(data.get("earningsAnnualData") or [], periods)
+    return {"target_price": target, "recommendations": recommendations,
+            "next_quarters": [earnings_row(e) for e in quarters], "next_years": [earnings_row(e) for e in years]}
+
+
+def dividend_history(data: dict, periods: int) -> dict:
+    payments = sorted(data.get("dividendsData") or [], key=lambda d: d["Exdate"], reverse=True)
+    if not payments:
+        return {}
+    annual = sorted(data.get("dividendsAnnualData") or [], key=lambda d: d["FiscalPeriod"])
+    paid = [d for d in annual if not d.get("Estimate")][-periods:]
+    expected = [d for d in annual if d.get("Estimate")][:periods]
+    # finviz's dividendExDate may be a declared date that has not arrived yet
+    today = date.today().isoformat()
+    ex_dates = {d["Exdate"][:10] for d in payments} | {(data.get("dividendExDate") or "")[:10]} - {""}
+    return {"ttm": rounded(data.get("dividendTTM"), 4), "next_year_estimate": rounded(data.get("dividendEstimate"), 4),
+            "last_ex_date": max((d for d in ex_dates if d <= today), default=None),
+            "next_ex_date": min((d for d in ex_dates if d > today), default=None),
+            "payments": [present({"ex_date": d["Exdate"], "ordinary": d.get("Ordinary"),
+                                  "special": d.get("Special") or None}) for d in payments[:periods]],
+            "years": [present({"fiscal_period": d["FiscalPeriod"], "amount": rounded(d.get("Amount"), 4),
+                               "yield_pct": rounded(d.get("Yield")), "payout_pct": rounded(d.get("Payout")),
+                               "estimate": bool(d.get("Estimate"))}) for d in paid + expected]}
+
+
+def short_history(data: list, periods: int) -> dict:
+    rows = []
+    for e in sorted(data, key=lambda e: e["timestamp"], reverse=True)[:periods]:
+        short, shares, volume = e.get("shortInterest"), e.get("sharesFloat"), e.get("averageVolume")
+        rows.append(present({
+            "date": datetime.fromtimestamp(e["timestamp"], timezone.utc).date().isoformat(),
+            "short_interest_mshares": rounded(short, 3), "float_mshares": rounded(shares, 1),
+            "short_float_pct": round(100 * short / shares, 2) if short is not None and shares else None,
+            "avg_volume": round(volume) if volume else None,
+            "days_to_cover": round(short * 1e6 / volume, 2) if short is not None and volume else None}))
+    return {"reports": rows} if rows else {}
+
+
+HISTORY = {"earnings": ("ea", earnings_history), "forecast": ("fc", forecast_history),
+           "dividends": ("dv", dividend_history), "short_interest": ("si", short_history)}
+
+
+@tool
+def get_stock_history(
+    ticker: Annotated[str, Field(description=TICKER_DESC)],
+    section: Annotated[Literal["earnings", "forecast", "dividends", "short_interest"], Field(description="earnings = reported results vs estimates and price reaction; forecast = analyst target price, recommendations and future estimates; dividends = payments and per year; short_interest = report history")] = "earnings",
+    periods: Annotated[int, Field(ge=1, le=40, description="Number of quarters, years, payments or reports")] = 8,
+) -> str:
+    """History of one stock from finviz: earnings and sales against estimates (with the share price
+    reaction), analyst forecasts, dividends or short interest. EPS and dividends are per share;
+    *_musd are USD millions; *_mshares are millions of shares. Newest first, except estimates and
+    dividend years."""
+    symbol = normalize(ticker)
+    code, build = HISTORY[section]
+    node = page(f"stock?t={symbol}&ty={code}").select_one("script#route-init-data")
+    if not node or not node.string:
+        raise FinvizError(f"No {section} data for '{ticker}' on finviz")
+    data = json.loads(node.string)
+    result = build(data, periods) if data else {}
+    if not result:
+        raise FinvizError(f"finviz has no {section} data for '{ticker}' (normal for ETFs, tiny companies or non-payers)")
+    return {"ticker": symbol, "section": section, **result}
 
 
 # ---------------------------------------------------------------------------
@@ -326,23 +560,75 @@ def weighted(items: list[tuple[float, float | None]]) -> float | None:
     return round(sum(w * p for w, p in valid) / total, 2) if total else None
 
 
+# our name -> finviz key. Closed list on purpose: finviz answers the 1-day performance, without any
+# error, to a key it does not know.
+MAP_METRICS = {"pe": "pe", "forward_pe": "fpe", "peg": "peg", "ps": "ps", "pb": "pb", "pfcf": "pfcf",
+               "ev_ebitda": "evebitda", "ev_sales": "evsales", "dividend_yield": "div",
+               "eps_growth_this_year": "epsthisyear", "eps_growth_next_year": "epsnextyear",
+               "eps_growth_next_5y": "epsnext5y", "eps_qoq": "epsqoq", "sales_qoq": "salesqoq",
+               "roa": "roa", "roe": "roe", "roic": "roic", "gross_margin": "grossmargin",
+               "operating_margin": "operatingmargin", "net_margin": "netmargin", "debt_equity": "debteq",
+               "short_float": "short", "analyst_recommendation": "rec", "relative_volume": "relvol",
+               "insider_transactions": "insidertrans", "from_52w_high": "h52wrel", "from_52w_low": "l52wrel",
+               "earnings_reaction": "earnperf"}
+Metric = Literal[("performance", *MAP_METRICS)]
+
+
+def map_metric(map_type: str, metric: str) -> dict:
+    values = fetch_json(f"api/map_perf?t={map_type}&st={MAP_METRICS[metric]}", TTL_MAP)["nodes"]
+    daily = map_perf(map_type, "1d")
+    common = [t for t, v in values.items() if v is not None and daily.get(t) is not None]
+    if len(common) > 20 and sum(abs(values[t] - daily[t]) < 0.05 for t in common) > 0.8 * len(common):
+        raise FinvizError(f"finviz no longer provides '{metric}' for maps (it answered the 1-day performance)")
+    return values
+
+
+def median(members: list) -> float | None:
+    values = [s["value"] for s in members if s["value"] is not None]
+    return round(statistics.median(values), 2) if values else None
+
+
+def metric_summary(stocks: list, groups: dict, top: int, min_cap_musd: float) -> dict:
+    summary = [{"name": name, "stocks": len(members),
+                "with_data": sum(s["value"] is not None for s in members), "median": median(members)}
+               for name, members in groups.items()]
+    summary.sort(key=lambda g: float("-inf") if g["median"] is None else g["median"], reverse=True)
+
+    def brief(s):
+        return {"ticker": s["ticker"], "name": s["name"], "value": s["value"], "market_cap_musd": s["cap"]}
+
+    ranked = sorted((s for s in stocks if s["value"] is not None and s["cap"] >= min_cap_musd),
+                    key=lambda s: s["value"], reverse=True)
+    return {"stocks": len(stocks), "with_data": sum(s["value"] is not None for s in stocks),
+            "median": median(stocks), "groups": summary, "best_worst_min_cap_musd": min_cap_musd,
+            "highest": [brief(s) for s in ranked[:top]], "lowest": [brief(s) for s in ranked[::-1][:top]],
+            "largest": [brief(s) for s in sorted(stocks, key=lambda s: s["cap"], reverse=True)[:top]],
+            "note": "Medians of the stocks that have the figure (e.g. no P/E for loss makers). Yields, growth, "
+                    "returns on capital, margins, short float, insider transactions, 52-week distances and "
+                    "earnings reaction are percentages; analyst_recommendation goes from 1 (strong buy) to 5 "
+                    "(strong sell)."}
+
+
 @tool
 def get_index_map(
     index: Annotated[Literal["sp500", "dow_jones", "nasdaq100", "russell1000", "russell2000",
                              "full_market", "world"], Field(description="Which finviz map; world = foreign ADRs by country")] = "sp500",
     period: Annotated[Period, Field(description="Time range of the performance")] = "1d",
-    sector: Annotated[str, Field(description="Optional: zoom into one sector (or region for 'world'), e.g. 'Technology'; returns its industries and stocks")] = "",
+    sector: Annotated[str, Field(description="Optional: zoom into one sector (or country for 'world'), e.g. 'Technology'; returns its industries and stocks")] = "",
     top: Annotated[int, Field(ge=1, le=50, description="Number of best/worst/largest stocks to list")] = 10,
     min_cap_musd: Annotated[float, Field(ge=0, description="Minimum market cap (USD millions) to appear in best/worst; 0 = no filter. Group figures always include every stock")] = 300,
+    metric: Annotated[Metric, Field(description="What the map shows. Anything but 'performance' ignores 'period' and returns medians per group plus the highest and lowest stocks")] = "performance",
 ) -> str:
     """The finviz stock map (heatmap) of an index as data: performance of the index and its sectors
     (or of the industries inside one sector) plus the best, worst and largest stocks (micro caps
     are left out of best/worst, see min_cap_musd). reference_etf is the real return of an ETF
     tracking the index or S&P 500 sector. Where no ETF exists, estimated_* figures are computed
     from market caps: rough, only good for comparing. The Dow Jones is price-weighted, so its
-    groups list their stocks instead. Performance figures are percentages (price return)."""
+    groups list their stocks instead. Performance figures are percentages (price return). With
+    'metric' the same map shows valuation, growth, margins, short float, etc."""
     map_type = INDEX_MAPS[index]
-    tree, perf = map_tree(map_type), map_perf(map_type, period)
+    tree = map_tree(map_type)
+    perf = map_perf(map_type, period) if metric == "performance" else map_metric(map_type, metric)
     stocks = [{"ticker": leaf["name"], "name": leaf.get("description", ""), "path": path,
                "cap": leaf.get("value", 0), "perf": perf.get(leaf["name"])}
               for path, leaf in leaves(tree)]
@@ -362,11 +648,20 @@ def get_index_map(
     for s in stocks:
         if len(s["path"]) > level:
             groups.setdefault(s["path"][level], []).append(s)
+    if metric != "performance":
+        for s in stocks:
+            s["value"] = s["perf"]
+        return {"index": index, "metric": metric, "sector": sector or None,
+                **metric_summary(stocks, groups, top, min_cap_musd)}
     estimate = index not in PRICE_WEIGHTED
     etf_perf = map_perf("etf", period) if index in BENCHMARKS else {}
 
     def reference(ticker):
-        return {"ticker": ticker, "perf_pct": etf_perf.get(ticker)}
+        entry = {"ticker": ticker, "perf_pct": etf_perf.get(ticker)}
+        name = ucits.find_sector(ticker)
+        if name:
+            entry["ucits"] = ucits.short(ucits.SECTORS[name]["ucits"])
+        return entry
 
     total_cap = sum(s["cap"] for s in stocks) or 1
     summary = []
@@ -438,15 +733,33 @@ def etf_group(group: str) -> dict[str, list]:
     raise FinvizError(f"The ETF map has no group '{group}'")
 
 
-def _sector_of_etf(ticker: str) -> str | None:
-    """finviz sector name for any ETF listed under 'US Sector' in the Major ETFs map."""
+def _in_sector_map(ticker: str) -> tuple[str | None, str] | None:
+    """(finviz sector name or None, ETF name) for an ETF under 'US Sector' in the Major ETFs map."""
     try:
         for sub, items in etf_group("US Sector").items():
-            if any(leaf["name"] == ticker for leaf in items):
-                return ucits.find_sector(sub)
+            for leaf in items:
+                if leaf["name"] == ticker:
+                    return ucits.find_sector(sub), leaf.get("description", "")
     except FinvizError:
         pass
     return None
+
+
+def _ucits_for_etf(ticker: str, name: str = "") -> dict | None:
+    """UCITS conversion of one US sector or industry ETF; None if it is neither."""
+    found = _in_sector_map(ticker)
+    if found is None and ticker not in ucits.BY_ETF:
+        sector = ucits.find_sector(ticker)  # a Select Sector SPDR, should the map fail
+        if not sector:
+            return None
+        found = sector, ""
+    sector, map_name = found or (None, "")
+    leveraged = bool(LEVERAGED.search(map_name or name))
+    entry = {"etf": ticker, "sector": sector, **ucits.for_etf(ticker, sector, leveraged)}
+    entry["match_meaning"] = ("leveraged or inverse ETF: no UCITS equivalent is given" if leveraged
+                              else ucits.MATCHES[entry["match"]])
+    entry["note"] = ucits.NOTE
+    return entry
 
 
 @tool
@@ -459,7 +772,9 @@ def get_etf_map(
 ) -> str:
     """finviz 'Major ETFs (US)' map: performance of US sectors (default) or other ETF blocks over
     several time ranges at once. For each sector: AUM-weighted average of its ETFs, the US Select
-    Sector SPDR as reference, and the largest ETFs. Figures are percentages in USD."""
+    Sector SPDR as reference, and the largest ETFs. In 'US Sector' every ETF carries its UCITS
+    equivalent (ucits) and how close it is (ucits_match, explained in ucits_matches). Figures are
+    percentages in USD."""
     periods = list(dict.fromkeys(periods)) or DEFAULT_PERIODS
     subgroups = etf_group(group)
     if subgroup:
@@ -488,11 +803,15 @@ def get_etf_map(
         sector = ucits.find_sector(name) if group == "US Sector" else None
         if sector:
             ref = ucits.SECTORS[sector]["us_etf"]
-            entry["reference_etf"] = {"ticker": ref, "perf_pct": {p: perf[p].get(ref) for p in periods}}
-            entry["ucits"] = [f"{u['lse_ticker']} ({u['isin']})" for u in ucits.SECTORS[sector]["ucits"]]
+            entry["reference_etf"] = {"ticker": ref, "perf_pct": {p: perf[p].get(ref) for p in periods},
+                                      "ucits": ucits.short(ucits.SECTORS[sector]["ucits"])}
         largest = sorted(items, key=lambda x: x.get("value", 0), reverse=True)[:etfs_per_subgroup]
         if largest:
             entry["largest_etfs"] = [row(x) for x in largest]
+            if group == "US Sector":
+                for r in entry["largest_etfs"]:
+                    found = ucits.for_etf(r["ticker"], sector, bool(LEVERAGED.search(r["name"])))
+                    r["ucits"], r["ucits_match"] = ucits.short(found["ucits"]), found["match"]
         result.append(entry)
     first = periods[0]
     def sort_key(entry):
@@ -502,12 +821,236 @@ def get_etf_map(
         return float("-inf") if value is None else value
 
     result.sort(key=sort_key, reverse=True)
-    return {"map": "Major ETFs (US)", "group": group, "sorted_by": first,
-            "leveraged_included": include_leveraged, "subgroups": result}
+    answer = {"map": "Major ETFs (US)", "group": group, "sorted_by": first,
+              "leveraged_included": include_leveraged, "subgroups": result}
+    if group == "US Sector":
+        answer["ucits_matches"], answer["ucits_note"] = ucits.MATCHES, ucits.NOTE
+    return answer
 
 
 # ---------------------------------------------------------------------------
-# STEP 5. News
+# STEP 5. Market overview, calendars, screener signals and other markets
+# ---------------------------------------------------------------------------
+def signal_row(row: dict) -> dict:
+    tip = row["ticker"].get("tooltip") or {}
+    return {"ticker": row["ticker"]["symbol"], "signal": row["signal"]["title"]["long"],
+            "last": row["last"], "change_pct": row["change"]["text"], "volume": row["volume"],
+            "market_cap": tip.get("value")}
+
+
+@tool
+def get_market_overview() -> str:
+    """Snapshot of the US market today from the finviz home page: main indices, why the market is
+    moving, breadth (advancing/declining, new highs/lows, above/below SMA50 and SMA200), stocks
+    flagged by signals (top gainers and losers, new highs, most volatile...), chart patterns, tickers
+    with major news, main headlines, futures and forex. Many flagged stocks are tiny: check
+    market_cap. For more on one signal use get_screener_signal."""
+    soup = page("")
+    home = embedded(soup, "marketStatsBars")
+    if not home:
+        raise FinvizError("Market data not found on the finviz home page")
+    result: dict = {}
+    indices = soup.select_one("script#js-indices")
+    if indices and indices.string:
+        names = {"DJI": "Dow Jones", "COMP": "Nasdaq Composite", "SPX": "S&P 500", "IWM": "Russell 2000 (IWM ETF)"}
+        result["indices"] = [{"name": names.get(k, k), "last": round(v["lastClose"], 2), "change_pct": v["perfDayPct"]}
+                             for k, v in json.loads(indices.string).items()]
+    why = soup.select_one("script#why-stock-moving-init-data")
+    if why and why.string:
+        moving = json.loads(why.string).get("whyMoving") or {}
+        if moving.get("headline"):
+            summary = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", moving.get("summary") or "").replace("**", "")
+            result["why_market_moving"] = {"time": moving.get("dateTime", "")[:16], "headline": moving["headline"],
+                                           "summary": summary}
+    result["breadth"] = [{b["leftTitle"]: b["leftCount"], b["rightTitle"]: b["rightCount"],
+                          f"{b['leftTitle']} pct": b["leftPercent"], **({"measure": b["middleTitle"]} if b.get("middleTitle") else {})}
+                         for b in home["marketStatsBars"]]
+    result["signals"] = [signal_row(r) for side in ("left", "right") for r in home["signalCard"][side]["rows"]]
+    result["patterns"] = {row["signal"]["title"]["long"]: [t["symbol"] for t in row["tickers"]]
+                          for table in home.get("patternTables") or [] for row in table["rows"]}
+    result["major_news_movers"] = {c["ticker"]["symbol"]: c["change"]["text"]
+                                   for c in (home.get("majorNews") or {}).get("cells", [])}
+    result["headlines"] = [{k: h[k] for k in ("time", "title", "url")} for h in home.get("headlines") or []]
+    for key, out_key in (("futures", "futures"), ("forexAndBonds", "forex_and_bonds")):
+        result[out_key] = [{"name": r["label"], "last": r["last"], "change_pct": r["changePercent"]}
+                           for r in (home.get(key) or {}).get("rows", [])]
+    return result
+
+
+def rounded(value, digits: int = 2):
+    return round(value, digits) if isinstance(value, float) else value
+
+
+def compact(entry: dict, fields: dict) -> dict:
+    return {out_key: rounded(entry[key], 4) for key, out_key in fields.items() if entry.get(key) not in (None, "")}
+
+
+ECONOMIC_FIELDS = {"date": "time", "event": "event", "reference": "reference", "actual": "actual",
+                   "forecast": "forecast", "previous": "previous", "importance": "importance"}
+EARNINGS_FIELDS = {"ticker": "ticker", "company": "company", "earningsDate": "time",
+                   "isEarningDateEstimate": "date_is_estimate", "marketCap": "market_cap_musd",
+                   "epsEstimate": "eps_estimate", "epsActual": "eps_actual", "epsSurprise": "eps_surprise_pct",
+                   "salesEstimate": "sales_estimate_musd", "salesActual": "sales_actual_musd",
+                   "salesSurprise": "sales_surprise_pct", "oneDayPriceReaction": "price_reaction_pct"}
+DIVIDEND_FIELDS = {"ticker": "ticker", "company": "company", "exdate": "ex_date", "ordinary": "ordinary",
+                   "special": "special", "yield": "yield_pct"}
+
+
+@tool
+def get_calendar(
+    kind: Annotated[Literal["economic", "earnings", "earnings_season", "dividends"], Field(description="economic = US macro releases of one week; earnings = companies reporting on one day; earnings_season = largest upcoming reports; dividends = ex-dividend on one day")] = "economic",
+    day: Annotated[str, Field(description="YYYY-MM-DD; empty = today")] = "",
+    min_importance: Annotated[int, Field(ge=1, le=3, description="Only for economic: 1 = all, 3 = market movers")] = 1,
+    limit: Annotated[int | None, Field(ge=1, le=200, description="Maximum entries; empty = 200 for economic (the whole week), 50 for the rest")] = None,
+) -> str:
+    """finviz calendars: economic releases (actual, forecast, previous, importance 1-3), earnings
+    (EPS and sales vs estimates, price reaction), the upcoming earnings season, or ex-dividend
+    dates. Times are US Eastern. earnings lists the 50 largest companies of the day and dividends
+    the 50 highest yields; total says how many there are. earnings_season only covers the season
+    finviz is showing: for dates beyond it use earnings, one day at a time. The top yields are
+    usually weekly-pay option ETFs with annualized figures in the hundreds: not ordinary dividends."""
+    query = ""
+    if day.strip():
+        try:
+            query = f"dateFrom={date.fromisoformat(day.strip()).isoformat()}"
+        except ValueError:
+            raise FinvizError("'day' must be YYYY-MM-DD") from None
+    path, key, sort = {"economic": ("calendar/economic", "economic", ""),
+                       "earnings": ("calendar/earnings", "earnings", "sort=-marketCap"),
+                       "earnings_season": ("calendar/earnings/season-preview", "earningsSeasonPreview", ""),
+                       "dividends": ("calendar/dividends", "dividends", "sort=-yield")}[kind]
+    params = "&".join(p for p in (query, sort) if p)
+    data = embedded(page(f"{path}?{params}" if params else path), key)
+    if not data or data[key] is None:
+        raise FinvizError("Calendar data not found on finviz")
+    block = data[key]
+    entries = block["entries"]
+    total = None
+    if isinstance(entries, dict):  # paginated calendars
+        total, entries = entries.get("totalItemsCount"), entries["items"]
+    if kind == "economic":
+        entries = sorted((e for e in entries if e.get("importance", 0) >= min_importance), key=lambda e: e["date"])
+        fields = ECONOMIC_FIELDS
+    elif kind == "dividends":
+        fields = DIVIDEND_FIELDS
+    else:
+        if kind == "earnings_season":
+            # for some dates finviz answers an empty week, for others it ignores the date
+            start = (block.get("initialDateFrom") or "")[:10]
+            if query and (not entries or
+                          start and abs((date.fromisoformat(start) - date.fromisoformat(day.strip())).days) > 7):
+                raise FinvizError(f"finviz's earnings season preview has nothing for the week of {day.strip()}. "
+                                  "That does not mean nobody reports: use kind='earnings' with a single day.")
+            total = block.get("totalCount")
+            entries = sorted(entries, key=lambda e: e.get("marketCap") or 0, reverse=True)
+        fields = EARNINGS_FIELDS
+    if limit is None:  # a cut economic week would silently drop its last days
+        limit = 200 if kind == "economic" else 50
+    rows = [compact(e, fields) for e in entries[:limit]]
+    return {"kind": kind, "from": block.get("initialDateFrom"),
+            "total": len(entries) if total is None else total, "returned": len(rows), "entries": rows}
+
+
+# name -> (view, signal): exactly the screener pages that finviz's robots.txt allows, one by one.
+# f_ssr and f_halted are allowed too but left out: finviz ignores them and lists every stock.
+SIGNALS = {name: (view, code) for view, codes in {
+    340: {"top_gainers": "ta_topgainers", "top_losers": "ta_toplosers", "new_high": "ta_newhigh",
+          "new_low": "ta_newlow", "upgrades": "n_upgrades", "downgrades": "n_downgrades",
+          "earnings_before_open": "n_earningsbefore", "earnings_after_close": "n_earningsafter",
+          "insider_buying": "it_latestbuys", "insider_selling": "it_latestsales"},
+    320: {"most_volatile": "ta_mostvolatile", "most_active": "ta_mostactive",
+          "unusual_volume": "ta_unusualvolume", "major_news": "n_majornews"},
+    210: {"overbought": "ta_overbought", "oversold": "ta_oversold",
+          "trendline_support": "ta_p_tlsupport", "trendline_resistance": "ta_p_tlresistance",
+          "horizontal_sr": "ta_p_horizontal", "wedge_up": "ta_p_wedgeup", "wedge": "ta_p_wedge",
+          "wedge_down": "ta_p_wedgedown", "triangle_ascending": "ta_p_wedgeresistance",
+          "triangle_descending": "ta_p_wedgesupport", "channel_up": "ta_p_channelup",
+          "channel": "ta_p_channel", "channel_down": "ta_p_channeldown", "double_top": "ta_p_doubletop",
+          "multiple_top": "ta_p_multipletop", "double_bottom": "ta_p_doublebottom",
+          "multiple_bottom": "ta_p_multiplebottom", "head_and_shoulders": "ta_p_headandshoulders",
+          "inverse_head_and_shoulders": "ta_p_headandshouldersinv"},
+}.items() for name, code in codes.items()}
+Signal = Literal[tuple(SIGNALS)]
+MAX_SIGNAL_MATCHES = 1000  # real signals match a few hundred at most
+SCREENER_NUMBERS = {"price": "price", "change": "change_pct", "volume": "volume", "averageVolume": "avg_volume",
+                    "marketCap": "market_cap_musd", "PE": "pe", "forwardPE": "forward_pe",
+                    "shortInterestShare": "short_float_pct", "high52w": "from_52w_high_pct",
+                    "recom": "analyst_recommendation", "targetPrice": "target_price"}
+
+
+@tool
+def get_screener_signal(
+    signal: Annotated[Signal, Field(description="finviz signal or chart pattern")] = "top_gainers",
+) -> str:
+    """Stocks that finviz's screener flags with one signal: gainers/losers, new highs/lows, unusual
+    volume, upgrades/downgrades, earnings, insider activity, overbought/oversold or chart patterns.
+    Only the first page (10-12 stocks, in finviz's default order) is available: total says how many
+    match. No custom filters. Chart-pattern and overbought/oversold signals give only company,
+    industry, country and market cap."""
+    view, code = SIGNALS[signal]
+    data = embedded(page(f"screener/stocks?v={view}&s={code}"), "screenerType")
+    if not data:
+        raise FinvizError("Screener data not found on finviz")
+    stocks = []
+    if view == 210:
+        block = data["charts"]
+        total = block.get("totalCount")
+        for chart in block.get("charts") or []:
+            company, _, rest = (chart.get("boxoverHtml") or "").partition("<br>")
+            fields = [html.unescape(x).strip() for x in rest.split("•")]
+            stocks.append(present({"ticker": chart["ticker"],
+                                   "company": html.unescape(re.sub(r"<[^>]+>", "", company)),
+                                   **dict(zip(("industry", "country", "market_cap"), fields))}))
+    else:
+        block = data.get("data") or {}
+        total = block.get("totalCount", 0)
+        reasons = (data.get("blocks") or {}).get("wiims") or {}
+        for row in block.get("rows") or []:
+            info, numbers = row["text"], row["numbers"]
+            ticker = info["ticker"]
+            stocks.append(present({"ticker": ticker, "company": info.get("company"),
+                                   "industry": info.get("industry"), "country": info.get("country"),
+                                   **{out_key: rounded(numbers.get(key)) for key, out_key in SCREENER_NUMBERS.items()},
+                                   "why_moving": (reasons.get(ticker) or {}).get("headline")}))
+    if (total or 0) > MAX_SIGNAL_MATCHES:  # an unknown signal gets the unfiltered list, without any error
+        raise FinvizError(f"finviz no longer applies the signal '{signal}' (it listed {total} stocks)")
+    for stock in stocks:
+        if "avg_volume" in stock:
+            stock["avg_volume"] = round(stock["avg_volume"])
+    return {"signal": signal, "total": total, "returned": len(stocks), "stocks": stocks}
+
+
+MARKET_PERIODS = {"5min": "perf5minPct", "1h": "perfHourPct", "1d": "perfDayPct", "1w": "perfWeekPct",
+                  "1m": "perfMonthPct", "mtd": "perfMtdPct", "3m": "perfQuarterPct",
+                  "6m": "perfHalfYearPct", "ytd": "perfYtdPct", "1y": "perfYearPct"}
+
+
+@tool
+def get_markets(
+    market: Annotated[Literal["futures", "forex", "crypto"], Field(description="Which market")] = "futures",
+    sort_by: Annotated[Literal["5min", "1h", "1d", "1w", "1m", "mtd", "3m", "6m", "ytd", "1y"], Field(description="Sort by this performance, best first")] = "1d",
+    group: Annotated[str, Field(description="Only futures: INDICES, ENERGY, METALS, GRAINS, SOFTS, RATES or CURRENCIES")] = "",
+) -> str:
+    """Futures (indices, energy, metals, agriculture, rates, currencies), forex pairs or
+    cryptocurrencies from finviz: last price and percentage performance from 5 minutes to 1 year.
+    For rate futures such as '10 Year Yield' the figure is the relative change of the value."""
+    rows = fetch_json(f"api/{market}/performance", TTL_LIVE).get("rows")
+    if not rows:
+        raise FinvizError(f"No {market} data from finviz")
+    if group:
+        names = sorted({r["group"] for r in rows if r.get("group")})
+        if group.strip().upper() not in names:
+            raise FinvizError("'group' only applies to futures. Options: " + ", ".join(names or ["(none)"]))
+        rows = [r for r in rows if r.get("group") == group.strip().upper()]
+    key = MARKET_PERIODS[sort_by]
+    rows = sorted(rows, key=lambda r: float("-inf") if r.get(key) is None else r[key], reverse=True)
+    return {"market": market, "sorted_by": sort_by, "rows": [
+        present({"ticker": r["ticker"], "name": r.get("label"), "group": r.get("group"), "last": r.get("last"),
+                 "perf_pct": {p: r.get(k) for p, k in MARKET_PERIODS.items()}}) for r in rows]}
+
+
+# ---------------------------------------------------------------------------
+# STEP 6. News
 # ---------------------------------------------------------------------------
 def news_rows(rows, limit: int) -> list[dict]:
     items = []
@@ -536,7 +1079,7 @@ def get_news(
     limit: Annotated[int, Field(ge=1, le=100)] = 25,
 ) -> str:
     """Latest headlines from finviz: general market news, blogs, news tagged with stocks/ETFs/crypto
-    (with the day's move of each ticker), or the news of one ticker. Titles and links only."""
+    (with the tickers of each item and, when finviz shows it, their move today), or the news of one ticker. Titles and links only."""
     if ticker.strip():
         return {"ticker": normalize(ticker), "news": ticker_news(quote_page(ticker), limit)}
     if category in ("market", "blogs"):
@@ -554,7 +1097,7 @@ def get_news(
 
 
 # ---------------------------------------------------------------------------
-# STEP 6. Groups (sector performance) and conversion to UCITS
+# STEP 7. Groups (sector performance) and conversion to UCITS
 # ---------------------------------------------------------------------------
 GROUP_VIEWS = {"performance": 140, "overview": 110, "valuation": 120}
 SORT_COLUMNS = {"1d": "Change %", "1w": "Perf Week", "1m": "Perf Month", "3m": "Perf Quart",
@@ -568,13 +1111,9 @@ def number(value: str) -> float:
         return float("-inf")
 
 
-def _ucits_entry(sector: str, requested: str = "") -> dict:
+def _ucits_entry(sector: str) -> dict:
     s = ucits.SECTORS[sector]
-    entry = {"sector": sector, "us_reference_etf": s["us_etf"], "ucits": s["ucits"], "note": ucits.NOTE}
-    if requested and requested != s["us_etf"]:
-        entry["warning"] = (f"{requested} is not {s['us_etf']}: same sector but a different index, "
-                            "so holdings and returns differ.")
-    return entry
+    return {"sector": sector, "us_reference_etf": s["us_etf"], "ucits": s["ucits"], "note": ucits.NOTE}
 
 
 @tool
@@ -604,7 +1143,8 @@ def get_sector_performance(
     column = SORT_COLUMNS[sort_by]
     if view == "performance":
         rows.sort(key=lambda r: number(r.get(column, "")), reverse=True)
-    result = {"group": group, "view": view, "sector": sector or None, "rows": rows[:limit]}
+    result = {"group": group, "view": view, "sector": sector or None,
+              "total": len(rows), "returned": len(rows[:limit]), "rows": rows[:limit]}
     if to_ucits:
         if group != "sector":
             raise FinvizError("to_ucits only applies to group='sector' (use get_ucits_equivalent for one sector)")
@@ -625,27 +1165,27 @@ def get_sector_performance(
 
 @tool
 def get_ucits_equivalent(
-    query: Annotated[str, Field(description="US sector ETF (XLK, VGT, SOXX...) or sector name ('Technology', 'Financial'). Empty = full table")] = "",
+    query: Annotated[str, Field(description="US sector or industry ETF (XLK, VGT, SOXX, IBB, ITA...) or sector name ('Technology', 'Financial'). Empty = the 11 sectors")] = "",
 ) -> str:
-    """Conversion to UCITS: which UCITS ETFs (ISIN, London ticker, index) replace a US sector or
-    US sector ETF for a European investor. Only covers the 11 US stock market sectors."""
+    """Conversion to UCITS: which UCITS ETFs (ISIN, ticker, index) replace a US sector, sector ETF
+    or industry ETF for a European investor. For an ETF, 'match' says how close the replacement is
+    (from 'reference' to 'none'): always tell the user when it is not like-for-like."""
     if not query.strip():
         return {"sectors": [{"sector": k, "us_reference_etf": v["us_etf"], "ucits": v["ucits"]}
                             for k, v in ucits.SECTORS.items()], "note": ucits.NOTE}
     name = ucits.find_sector(query)
-    if name:
-        asked = query.strip().upper()
-        return _ucits_entry(name, asked if asked == ucits.SECTORS[name]["us_etf"] else "")
+    if name and query.strip().upper() != ucits.SECTORS[name]["us_etf"]:
+        return _ucits_entry(name)
     ticker = normalize(query)
-    name = _sector_of_etf(ticker)
-    if not name:
-        raise FinvizError(f"No UCITS mapping for '{query}'. Only US sectors and sector ETFs: "
+    entry = _ucits_for_etf(ticker)
+    if not entry:
+        raise FinvizError(f"No UCITS mapping for '{query}'. Only US sectors and sector/industry ETFs: "
                           + ", ".join(f"{k} ({v['us_etf']})" for k, v in ucits.SECTORS.items()))
-    return _ucits_entry(name, ticker)
+    return entry
 
 
 # ---------------------------------------------------------------------------
-# STEP 7. Insider trading
+# STEP 8. Insider trading
 # ---------------------------------------------------------------------------
 TRANSACTIONS = {"buys": "Buy", "sales": "Sale", "proposed_sales": "Proposed Sale"}
 INSIDER_COLUMNS = {"Insider Trading": "Owner", "SEC Form 4": "Filed", "form4_url": "filing_url"}
